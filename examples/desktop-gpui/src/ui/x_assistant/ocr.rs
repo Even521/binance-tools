@@ -123,30 +123,43 @@ pub(super) fn locate_post_submit_button(path: &Path) -> anyhow::Result<Option<(i
     ];
 
     for (attempt, (scale_num, scale_den, threshold, mode_name)) in modes.iter().enumerate() {
+        let mode_started = Instant::now();
+        super::automation::log_event(&format!(
+            "[OCR][发帖按钮] 开始识别模式 {}/{}：{mode_name}",
+            attempt + 1,
+            modes.len()
+        ));
         let doc = recognize_document_image(
             &image::DynamicImage::ImageRgba8(crop.image.clone()),
             *scale_num,
             *scale_den,
             *threshold,
         )?;
-        let candidate = doc.lines.iter().filter_map(|line| {
-            let text = normalize_text(&line.text).to_lowercase();
-            let center_x = (line.left + line.right) * 0.5 / doc.scale_x;
-            let center_y = (line.top + line.bottom) * 0.5 / doc.scale_y;
-            let label_match = text.contains(&normalize_text("发帖"))
-                || text.contains(&normalize_text("发布"))
-                || text.contains("post");
-            // 发帖弹窗的按钮通常位于弹窗右下方，但不同窗口高度下
-            // 其相对位置可能高于回复弹窗按钮；按已采集的发帖截图覆盖 35%-90%。
-            let in_button_zone = center_x >= crop.width as f32 * 0.60
-                && center_x <= crop.width as f32 * 0.98
-                && center_y >= crop.height as f32 * 0.35
-                && center_y <= crop.height as f32 * 0.98;
-            super::automation::log_event(&format!(
-                "[OCR][发帖按钮] 候选检查：模式={mode_name}，文字匹配={label_match}，区域匹配={in_button_zone}"
-            ));
-            (label_match && in_button_zone).then_some((center_x, center_y, line.text.as_str()))
-        }).max_by(|left, right| left.1.total_cmp(&right.1));
+        let candidate = doc
+            .lines
+            .iter()
+            .filter_map(|line| {
+                let text = normalize_text(&line.text).to_lowercase();
+                let center_x = (line.left + line.right) * 0.5 / doc.scale_x;
+                let center_y = (line.top + line.bottom) * 0.5 / doc.scale_y;
+                let label_match = text.contains(&normalize_text("发帖"))
+                    || text.contains(&normalize_text("发布"))
+                    || text.contains("post");
+                // 发帖弹窗的按钮通常位于弹窗右下方，但不同窗口高度下
+                // 其相对位置可能高于回复弹窗按钮；按已采集的发帖截图覆盖 35%-90%。
+                let in_button_zone = center_x >= crop.width as f32 * 0.60
+                    && center_x <= crop.width as f32 * 0.98
+                    && center_y >= crop.height as f32 * 0.35
+                    && center_y <= crop.height as f32 * 0.98;
+                (label_match && in_button_zone).then_some((center_x, center_y, line.text.as_str()))
+            })
+            .max_by(|left, right| left.1.total_cmp(&right.1));
+        super::automation::log_event(&format!(
+            "[OCR][发帖按钮] 模式完成：{mode_name}，耗时={}ms，识别文本块={}，候选命中={}",
+            mode_started.elapsed().as_millis(),
+            doc.lines.len(),
+            candidate.is_some()
+        ));
 
         if let Some((center_x, center_y, _recognized)) = candidate {
             let point = (

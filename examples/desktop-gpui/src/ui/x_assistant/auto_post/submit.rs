@@ -7,13 +7,61 @@ use std::{
     path::PathBuf,
     sync::atomic::{AtomicBool, Ordering},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use super::content::PreparedPost;
 use crate::ui::x_assistant::ocr_status::recognize_send_status;
 use crate::ui::x_assistant::{automation, ocr};
 use anyhow::{Context, ensure};
+
+static POST_BUTTON_OCR_RUNNING: AtomicBool = AtomicBool::new(false);
+const POST_BUTTON_OCR_TIMEOUT: Duration = Duration::from_secs(30);
+
+fn locate_post_submit_button_interruptibly(
+    path: &std::path::Path,
+    cancel: &AtomicBool,
+) -> anyhow::Result<Option<(i32, i32)>> {
+    POST_BUTTON_OCR_RUNNING
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .map_err(|_| anyhow::anyhow!("上一次发帖按钮 OCR 仍未结束；不重复启动识别任务"))?;
+
+    let path = path.to_path_buf();
+    let (result_tx, result_rx) = std::sync::mpsc::sync_channel(1);
+    let worker = thread::Builder::new()
+        .name("post-submit-button-ocr".to_string())
+        .spawn(move || {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                ocr::locate_post_submit_button(&path)
+            }))
+            .unwrap_or_else(|_| Err(anyhow::anyhow!("发帖按钮 OCR 工作线程异常退出")));
+            POST_BUTTON_OCR_RUNNING.store(false, Ordering::Release);
+            let _ = result_tx.send(result);
+        });
+    if let Err(error) = worker {
+        POST_BUTTON_OCR_RUNNING.store(false, Ordering::Release);
+        return Err(error).context("启动发帖按钮 OCR 工作线程失败");
+    }
+
+    let started = Instant::now();
+    loop {
+        check_cancel(cancel)?;
+        let elapsed = started.elapsed();
+        if elapsed >= POST_BUTTON_OCR_TIMEOUT {
+            anyhow::bail!(
+                "发帖按钮 OCR 超过 {} 秒仍未完成；停止本次未提交操作",
+                POST_BUTTON_OCR_TIMEOUT.as_secs()
+            );
+        }
+        match result_rx.recv_timeout(Duration::from_millis(100)) {
+            Ok(result) => return result,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                anyhow::bail!("发帖按钮 OCR 工作线程提前退出")
+            }
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SubmitOutcome {
@@ -275,7 +323,7 @@ pub fn submit_prepared_post(
         );
 
         automation::log_post_event("[自动发帖][11/12] 定位并校验提交按钮");
-        let submit_point = ocr::locate_post_submit_button(&typed_image)?
+        let submit_point = locate_post_submit_button_interruptibly(&typed_image, cancel)?
             .context("未能通过 OCR 可靠定位 Post/发帖按钮，未点击发布")?;
         automation::log_post_event(&format!(
             "[自动发帖] 已识别弹窗发帖按钮，客户区坐标=({}, {})",
