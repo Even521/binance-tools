@@ -1,7 +1,7 @@
 //! Per-platform delivery tasks for prepared news posts.
 
-use anyhow::{ensure, Context};
-use rusqlite::{params, Connection, OptionalExtension};
+use anyhow::{Context, ensure};
+use rusqlite::{Connection, OptionalExtension, params};
 use std::{
     collections::HashSet,
     fs,
@@ -377,21 +377,20 @@ pub fn load_next_pending_by_filter_blocking(
         )
         .optional()?)
 }
-pub fn count_ready_posts_blocking(mode: &str) -> anyhow::Result<usize> {
+pub fn count_ready_posts_blocking(mode: &str, filter: &str) -> anyhow::Result<usize> {
     let connection = super::open_default_connection()?;
     ensure_schema(&connection)?;
     let count: i64 = connection.query_row(
         "SELECT COUNT(DISTINCT p.id) FROM x_published_posts p
          JOIN news_send_tasks t ON t.post_id = p.id
-         WHERE p.status IN ('pending', 'published', 'unknown', 'submitting')
-           AND ((t.status = 'pending'
-                 AND (?1 = 'all'
-                   OR (?1 = 'x' AND t.platform = 'x')
-                   OR (?1 = 'binance' AND t.platform = 'binance_square')))
-             OR (?1 = 'binance' AND t.platform = 'binance_square'
-                 AND t.status = 'skipped'
-                 AND t.last_error = '未配置币安广场 API Key，未发送'))",
-        [mode],
+         WHERE p.status = 'pending' AND t.status = 'pending'
+           AND (?1 = 'all'
+             OR (?1 = 'x' AND t.platform = 'x')
+             OR (?1 = 'binance' AND t.platform = 'binance_square'))
+           AND (?2 = 'all'
+             OR (?2 = 'crypto' AND t.news_id LIKE 'crypto_news:%')
+             OR (?2 = 'entertainment' AND t.news_id LIKE 'entertainment_news:%'))",
+        params![mode, filter],
         |row| row.get(0),
     )?;
     Ok(count.max(0) as usize)
@@ -402,7 +401,7 @@ pub fn count_sent_posts_last_hour_blocking(mode: &str) -> anyhow::Result<u64> {
     ensure_schema(&connection)?;
     let count: i64 = connection.query_row(
         "SELECT COUNT(DISTINCT post_id) FROM news_send_tasks
-         WHERE status IN ('sent', 'unknown', 'sending')
+         WHERE status IN ('sent', 'unknown')
            AND COALESCE(sent_at, updated_at) >= datetime('now', '+7 hours')
            AND (?1 = 'all'
              OR (?1 = 'x' AND platform = 'x')
@@ -420,7 +419,7 @@ pub fn seconds_since_last_send_blocking(mode: &str) -> anyhow::Result<Option<u64
         "SELECT CAST((julianday(datetime('now', '+8 hours')) -
                       julianday(MAX(COALESCE(sent_at, updated_at)))) * 86400 AS INTEGER)
          FROM news_send_tasks
-         WHERE status IN ('sent', 'unknown', 'sending')
+         WHERE status IN ('sent', 'unknown')
            AND (?1 = 'all'
              OR (?1 = 'x' AND platform = 'x')
              OR (?1 = 'binance' AND platform = 'binance_square'))",
@@ -440,6 +439,22 @@ pub fn claim_task_blocking(post_id: i64, platform: &str) -> anyhow::Result<bool>
         params![post_id, platform],
     )?;
     Ok(changed == 1)
+}
+
+/// Requeue an X task only when submit_prepared_post has definitively recorded
+/// that the post was not submitted. Unknown/submitting posts remain protected.
+pub fn release_unsubmitted_x_task_blocking(post_id: i64, error: &str) -> anyhow::Result<()> {
+    let connection = super::open_default_connection()?;
+    ensure_schema(&connection)?;
+    connection.execute(
+        "UPDATE news_send_tasks SET status = 'pending', last_error = ?2,
+             updated_at = datetime('now', '+8 hours')
+         WHERE post_id = ?1 AND platform = 'x' AND status = 'sending'
+           AND EXISTS (SELECT 1 FROM x_published_posts p
+                       WHERE p.id = news_send_tasks.post_id AND p.status = 'failed')",
+        params![post_id, error],
+    )?;
+    Ok(())
 }
 
 pub fn update_task_status_blocking(

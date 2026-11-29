@@ -5,7 +5,7 @@
 
 use std::{
     path::PathBuf,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
     thread,
     time::{Duration, Instant},
 };
@@ -15,16 +15,23 @@ use crate::ui::x_assistant::ocr_status::recognize_send_status;
 use crate::ui::x_assistant::{automation, ocr};
 use anyhow::{Context, ensure};
 
-static POST_BUTTON_OCR_RUNNING: AtomicBool = AtomicBool::new(false);
+static POST_BUTTON_OCR_WORKERS: AtomicUsize = AtomicUsize::new(0);
+const MAX_POST_BUTTON_OCR_WORKERS: usize = 2;
 const POST_BUTTON_OCR_TIMEOUT: Duration = Duration::from_secs(30);
 
 fn locate_post_submit_button_interruptibly(
     path: &std::path::Path,
     cancel: &AtomicBool,
 ) -> anyhow::Result<Option<(i32, i32)>> {
-    POST_BUTTON_OCR_RUNNING
-        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-        .map_err(|_| anyhow::anyhow!("上一次发帖按钮 OCR 仍未结束；不重复启动识别任务"))?;
+    POST_BUTTON_OCR_WORKERS
+        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |running| {
+            (running < MAX_POST_BUTTON_OCR_WORKERS).then_some(running + 1)
+        })
+        .map_err(|running| {
+            anyhow::anyhow!(
+                "已有 {running} 个发帖按钮 OCR 线程未结束，达到安全并发上限 {MAX_POST_BUTTON_OCR_WORKERS}"
+            )
+        })?;
 
     let path = path.to_path_buf();
     let (result_tx, result_rx) = std::sync::mpsc::sync_channel(1);
@@ -35,11 +42,11 @@ fn locate_post_submit_button_interruptibly(
                 ocr::locate_post_submit_button(&path)
             }))
             .unwrap_or_else(|_| Err(anyhow::anyhow!("发帖按钮 OCR 工作线程异常退出")));
-            POST_BUTTON_OCR_RUNNING.store(false, Ordering::Release);
+            POST_BUTTON_OCR_WORKERS.fetch_sub(1, Ordering::AcqRel);
             let _ = result_tx.send(result);
         });
     if let Err(error) = worker {
-        POST_BUTTON_OCR_RUNNING.store(false, Ordering::Release);
+        POST_BUTTON_OCR_WORKERS.fetch_sub(1, Ordering::AcqRel);
         return Err(error).context("启动发帖按钮 OCR 工作线程失败");
     }
 
@@ -169,6 +176,28 @@ fn ensure_x_compose_route(post_id: i64, label: &str) -> anyhow::Result<()> {
         "浏览器当前地址已不是 X 发帖页面（识别到：{address}）；为避免误点，停止自动发帖"
     );
     automation::log_post_event(&format!("[自动发帖] 二次地址校验通过：{address}"));
+    Ok(())
+}
+
+fn leave_unsubmitted_compose(post_id: i64) -> anyhow::Result<()> {
+    automation::native::navigate_to_x_home()?;
+    thread::sleep(Duration::from_millis(700));
+    let confirmation = capture_desktop(post_id, "unsubmitted-leave-confirmation")?;
+    if ocr::recognize_browser_leave_confirmation(&confirmation)? {
+        automation::log_post_event(
+            "[自动发帖] 识别到浏览器离站确认框；当前明确未点击发布，按回车确认离开并丢弃未提交草稿",
+        );
+        automation::native::press_enter()?;
+        thread::sleep(Duration::from_millis(900));
+    }
+
+    let route_image = capture_desktop(post_id, "unsubmitted-home-route-check")?;
+    let address = ocr::recognize_current_url(&route_image)?;
+    ensure!(
+        address.as_deref().is_some_and(ocr::is_x_home_address),
+        "清理未提交草稿后仍未确认回到 X 首页，当前地址={address:?}"
+    );
+    automation::log_post_event("[自动发帖] 已确认离开未提交的发帖页面并返回 X 首页");
     Ok(())
 }
 
@@ -512,6 +541,11 @@ pub fn submit_prepared_post(
             } else {
                 let _ =
                     binance_tools::db::x_posting::mark_post_failed_blocking(post.post_id, &reason);
+                if let Err(cleanup_error) = leave_unsubmitted_compose(post.post_id) {
+                    automation::log_post_event(&format!(
+                        "[自动发帖] 确认未点击发布，但关闭草稿/返回 X 首页失败：{cleanup_error:#}"
+                    ));
+                }
             }
             Err(error)
         }

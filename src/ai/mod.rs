@@ -23,6 +23,7 @@ use std::{
 pub const DEFAULT_AI_CONFIG_PATH: &str = "config/ai.json";
 const AI_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 const AI_REQUEST_TIMEOUT: Duration = Duration::from_secs(300);
+static NEWS_REWRITE_REQUEST_RUNNING: AtomicBool = AtomicBool::new(false);
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AiSettings {
@@ -508,11 +509,7 @@ impl ProviderSettings {
             api_url: Some("http://localhost:11434".to_string()),
             api_key_env: None,
             api_format: ApiFormat::OllamaNative,
-            available_models: vec![ModelDefinition::new(
-                "qwen3.5:4b",
-                "Qwen 3.5 4B",
-                32768,
-            )],
+            available_models: vec![ModelDefinition::new("qwen3.5:4b", "Qwen 3.5 4B", 32768)],
             auto_discover: true,
             ..Self::default()
         }
@@ -1105,9 +1102,7 @@ pub fn send_news_rewrite_chat_blocking(
         .send()
         .map_err(|err| anyhow!(format_ai_transport_error("ollama 新闻改写", &err)))?;
     let status = response.status();
-    let response_body = response
-        .text()
-        .context("读取 Ollama 新闻改写响应失败")?;
+    let response_body = response.text().context("读取 Ollama 新闻改写响应失败")?;
     if !status.is_success() {
         return Err(anyhow!(format_ai_http_error(
             "ollama 新闻改写",
@@ -1136,7 +1131,11 @@ pub fn send_news_rewrite_chat_blocking(
     let eval_count = value.get("eval_count").and_then(Value::as_u64);
     app_log::info!(
         "[AI 新闻改写] model={} elapsed={:.2}s total={:?} load={:?} eval_count={:?}",
-        selection.model, elapsed.as_secs_f64(), total_seconds, load_seconds, eval_count
+        selection.model,
+        elapsed.as_secs_f64(),
+        total_seconds,
+        load_seconds,
+        eval_count
     );
 
     Ok(ChatResponse {
@@ -1153,25 +1152,54 @@ pub fn send_news_rewrite_chat_cancellable_blocking(
     request_timeout: Duration,
     cancel: &std::sync::atomic::AtomicBool,
 ) -> anyhow::Result<ChatResponse> {
+    NEWS_REWRITE_REQUEST_RUNNING
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .map_err(|_| anyhow!("上一次新闻改写请求仍在后台运行；为避免堆积，不再启动新请求"))?;
+
     let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let request_cancelled = std::sync::Arc::clone(&cancelled);
     let request_settings = settings.clone();
     let request_messages = messages.to_vec();
-    let worker = std::thread::spawn(move || {
-        let result = send_news_rewrite_chat_blocking(
-            &request_settings, selection, &request_messages, request_timeout,
-        );
-        request_cancelled.store(true, std::sync::atomic::Ordering::Release);
-        result
-    });
+    let worker = thread::Builder::new()
+        .name("news-rewrite-request".to_string())
+        .spawn(move || {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                send_news_rewrite_chat_blocking(
+                    &request_settings,
+                    selection,
+                    &request_messages,
+                    request_timeout,
+                )
+            }))
+            .unwrap_or_else(|_| Err(anyhow!("新闻改写请求线程异常退出")));
+            NEWS_REWRITE_REQUEST_RUNNING.store(false, Ordering::Release);
+            request_cancelled.store(true, Ordering::Release);
+            result
+        });
+    let worker = match worker {
+        Ok(worker) => worker,
+        Err(error) => {
+            NEWS_REWRITE_REQUEST_RUNNING.store(false, Ordering::Release);
+            return Err(error).context("启动新闻改写请求线程失败");
+        }
+    };
 
+    let started = Instant::now();
     while !cancelled.load(std::sync::atomic::Ordering::Acquire) {
         if cancel.load(std::sync::atomic::Ordering::Acquire) {
             return Err(anyhow!("AI 请求期间收到停止信号；请求线程将在超时后退出"));
         }
+        if started.elapsed() >= request_timeout {
+            return Err(anyhow!(
+                "AI 改写请求超过 {} 秒；停止等待该请求",
+                request_timeout.as_secs()
+            ));
+        }
         std::thread::sleep(Duration::from_millis(100));
     }
-    worker.join().map_err(|_| anyhow!("AI 改写请求线程异常退出"))?
+    worker
+        .join()
+        .map_err(|_| anyhow!("AI 改写请求线程异常退出"))?
 }
 
 pub fn send_chat_with_model_timeout_blocking(
@@ -1227,9 +1255,9 @@ where
         ApiFormat::OpenAiChat => send_openai_compatible_chat_streaming(
             settings, &provider, &selection, messages, on_delta,
         ),
-        ApiFormat::OllamaNative => send_ollama_native_chat_streaming(
-            settings, &provider, &selection, messages, on_delta,
-        ),
+        ApiFormat::OllamaNative => {
+            send_ollama_native_chat_streaming(settings, &provider, &selection, messages, on_delta)
+        }
         ApiFormat::Anthropic | ApiFormat::Google => {
             let response = send_chat_with_model_blocking(settings, selection, messages)?;
             on_delta(&response.content);
@@ -1424,7 +1452,6 @@ fn ai_http_client_with_timeout(request_timeout: Duration) -> reqwest::blocking::
         .timeout(request_timeout)
 }
 
-
 fn ollama_native_base_url(api_url: &str) -> String {
     let mut base = api_url.trim().trim_end_matches('/').to_string();
     for suffix in ["/api/chat", "/chat/completions", "/v1"] {
@@ -1456,7 +1483,9 @@ fn send_ollama_native_chat(
     messages: &[ChatMessage],
     request_timeout: Duration,
 ) -> anyhow::Result<ChatResponse> {
-    let api_url = provider.api_url.as_deref()
+    let api_url = provider
+        .api_url
+        .as_deref()
         .ok_or_else(|| anyhow!("Ollama provider does not have api_url"))?;
     let params = settings.model_parameters(selection);
     let mut body = json!({
@@ -1483,15 +1512,21 @@ fn send_ollama_native_chat(
     if let Some(api_key) = provider.api_key() {
         request = request.bearer_auth(api_key);
     }
-    let response = request.send()
+    let response = request
+        .send()
         .map_err(|err| anyhow!(format_ai_transport_error("ollama", &err)))?;
     let status = response.status();
     let response_body = response.text().context("读取 Ollama 响应失败")?;
     if !status.is_success() {
-        return Err(anyhow!(format_ai_http_error("ollama", status, &response_body)));
+        return Err(anyhow!(format_ai_http_error(
+            "ollama",
+            status,
+            &response_body
+        )));
     }
     let value: Value = serde_json::from_str(&response_body).context("解析 Ollama 响应失败")?;
-    let content = value.pointer("/message/content")
+    let content = value
+        .pointer("/message/content")
         .and_then(Value::as_str)
         .or_else(|| value.pointer("/response").and_then(Value::as_str))
         .map(str::to_string)
@@ -1515,7 +1550,9 @@ fn send_ollama_native_chat_streaming<F>(
 where
     F: FnMut(&str),
 {
-    let api_url = provider.api_url.as_deref()
+    let api_url = provider
+        .api_url
+        .as_deref()
         .ok_or_else(|| anyhow!("Ollama provider does not have api_url"))?;
     let params = settings.model_parameters(selection);
     let mut body = json!({
@@ -1542,12 +1579,17 @@ where
     if let Some(api_key) = provider.api_key() {
         request = request.bearer_auth(api_key);
     }
-    let response = request.send()
+    let response = request
+        .send()
         .map_err(|err| anyhow!(format_ai_transport_error("ollama", &err)))?;
     let status = response.status();
     if !status.is_success() {
         let response_body = response.text().context("读取 Ollama 响应失败")?;
-        return Err(anyhow!(format_ai_http_error("ollama", status, &response_body)));
+        return Err(anyhow!(format_ai_http_error(
+            "ollama",
+            status,
+            &response_body
+        )));
     }
 
     let mut content = String::new();
@@ -1555,14 +1597,17 @@ where
     let mut line = String::new();
     loop {
         line.clear();
-        if reader.read_line(&mut line).context("读取 Ollama 流式响应失败")? == 0 {
+        if reader
+            .read_line(&mut line)
+            .context("读取 Ollama 流式响应失败")?
+            == 0
+        {
             break;
         }
         if line.trim().is_empty() {
             continue;
         }
-        let value: Value = serde_json::from_str(line.trim())
-            .context("解析 Ollama 流式响应失败")?;
+        let value: Value = serde_json::from_str(line.trim()).context("解析 Ollama 流式响应失败")?;
         if let Some(error) = value.get("error").and_then(Value::as_str) {
             anyhow::bail!("Ollama 返回错误：{error}");
         }
@@ -1958,10 +2003,22 @@ mod tests {
 
     #[test]
     fn normalizes_ollama_native_base_urls() {
-        assert_eq!(ollama_native_base_url("http://localhost:11434"), "http://localhost:11434");
-        assert_eq!(ollama_native_base_url("http://localhost:11434/"), "http://localhost:11434");
-        assert_eq!(ollama_native_base_url("http://localhost:11434/v1"), "http://localhost:11434");
-        assert_eq!(ollama_native_base_url("http://localhost:11434/api/chat"), "http://localhost:11434");
+        assert_eq!(
+            ollama_native_base_url("http://localhost:11434"),
+            "http://localhost:11434"
+        );
+        assert_eq!(
+            ollama_native_base_url("http://localhost:11434/"),
+            "http://localhost:11434"
+        );
+        assert_eq!(
+            ollama_native_base_url("http://localhost:11434/v1"),
+            "http://localhost:11434"
+        );
+        assert_eq!(
+            ollama_native_base_url("http://localhost:11434/api/chat"),
+            "http://localhost:11434"
+        );
     }
 
     #[test]

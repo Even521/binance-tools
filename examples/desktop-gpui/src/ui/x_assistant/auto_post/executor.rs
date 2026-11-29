@@ -212,6 +212,21 @@ fn send_binance_news_task(
     Ok(result.status)
 }
 fn prefetch_loop(cancel: Arc<AtomicBool>, stop: Arc<AtomicBool>, filter: NewsFilter) {
+    match binance_tools::db::news_send_tasks::recover_interrupted_send_tasks_blocking() {
+        Ok(()) => {
+            app_log::post_info!(
+                "后台预热：已执行发送任务恢复，只将帖子仍为 pending 的 X sending 任务恢复为待发；unknown/submitting 不重发"
+            );
+        }
+        Err(error) => {
+            app_log::post_warn!("后台预热：恢复中断发送任务失败：{error:#}");
+        }
+    }
+    let filter_name = match filter {
+        NewsFilter::Crypto => "crypto",
+        NewsFilter::Entertainment => "entertainment",
+        NewsFilter::All => "all",
+    };
     let mut last_sync: Option<std::time::Instant> = None;
     loop {
         if cancel.load(Ordering::Acquire) || stop.load(Ordering::Acquire) {
@@ -246,8 +261,21 @@ fn prefetch_loop(cancel: Arc<AtomicBool>, stop: Arc<AtomicBool>, filter: NewsFil
         {
             app_log::post_warn!("后台预热：补充平台发送任务失败：{error:#}");
         }
-        let ready = binance_tools::db::news_send_tasks::count_ready_posts_blocking(&target_mode)
-            .unwrap_or(0);
+        let ready = binance_tools::db::news_send_tasks::count_ready_posts_blocking(
+            &target_mode,
+            filter_name,
+        )
+        .unwrap_or_else(|error| {
+            app_log::post_warn!("后台预热：统计当前平台/类别可发队列失败：{error:#}");
+            0
+        });
+        app_log::post_info!(
+            "后台预热：可发队列检查，平台模式={}，新闻类别={}，可发记录={}，预热目标={}",
+            target_mode,
+            filter_name,
+            ready,
+            PREFETCH_TARGET
+        );
         if ready < PREFETCH_TARGET {
             match prepare_next_post_blocking(filter, &cancel) {
                 Ok(Some(post)) => {
@@ -391,6 +419,10 @@ fn run_once_with_mode(
         return Ok(Some(result));
     }
     if let Some(Err(error)) = x_result {
+        let reason = format!("{error:#}");
+        // submit_prepared_post records pre-click failures as `failed`; only those
+        // are safe to retry. Its post-click failures are `unknown` and stay claimed.
+        binance_tools::db::news_send_tasks::release_unsubmitted_x_task_blocking(post_id, &reason)?;
         return Err(error).with_context(|| format!("X 发布失败 post_id={post_id}"));
     }
     match binance_result {

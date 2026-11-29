@@ -8,9 +8,9 @@ use std::{
     time::Duration,
 };
 
-use anyhow::{ensure, Context};
+use anyhow::{Context, ensure};
 use binance_tools::{
-    ai::{send_news_rewrite_chat_cancellable_blocking, AiSettings, ChatMessage},
+    ai::{AiSettings, ChatMessage, send_news_rewrite_chat_cancellable_blocking},
     db::{
         open_default_connection,
         x_posting::{
@@ -887,6 +887,10 @@ pub fn prepare_next_post_blocking(
         // 最终入库前再次清理，防止 AI 输出或压缩重试结果夹带链接。
         let content = match generate_post(&candidate, cancel) {
             Ok(content) => strip_urls(&content),
+            Err(error) if format!("{error:#}").contains("上一次新闻改写请求仍在后台运行") =>
+            {
+                return Err(error).context("新闻改写服务仍忙，暂停本轮候选预热");
+            }
             Err(error) => {
                 app_log::post_warn!(
                     "X 自动发帖内容准备：跳过无法生成合规文案的候选，news_id={}，原因={error:#}",
@@ -928,8 +932,8 @@ pub fn prepare_next_post_blocking(
 #[cfg(test)]
 mod tests {
     use super::{
-        clean_ai_text, contains_multiple_items, is_likely_same_news,
-        numeric_facts_are_source_supported, source_contains_multiple_items, NewsFilter, NewsKind,
+        NewsFilter, NewsKind, clean_ai_text, contains_multiple_items, is_likely_same_news,
+        numeric_facts_are_source_supported, source_contains_multiple_items,
     };
 
     #[test]

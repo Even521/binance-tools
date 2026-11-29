@@ -114,9 +114,34 @@ pub(super) fn locate_post_composer_input(path: &Path) -> anyhow::Result<Option<(
 /// 使用自动回复的局部弹窗 OCR 方式定位发帖按钮。
 /// 必须同时满足发帖文字匹配和弹窗右下区域约束，不使用猜测坐标。
 pub(super) fn locate_post_submit_button(path: &Path) -> anyhow::Result<Option<(i32, i32)>> {
+    let crop_started = Instant::now();
+    super::automation::log_event("[OCR][发帖按钮] 开始检测 compose 弹窗边界");
     let crop = crop_compose_dialog(path)?;
+    super::automation::log_event(&format!(
+        "[OCR][发帖按钮] 弹窗裁剪完成，耗时={}ms，范围=({}, {}) {}x{}",
+        crop_started.elapsed().as_millis(),
+        crop.left,
+        crop.top,
+        crop.width,
+        crop.height
+    ));
+    let button_left = crop.width * 55 / 100;
+    let button_top = crop.height * 55 / 100;
+    let button_width = crop.width - button_left;
+    let button_height = crop.height - button_top;
+    let button_region = image::imageops::crop_imm(
+        &crop.image,
+        button_left,
+        button_top,
+        button_width,
+        button_height,
+    )
+    .to_image();
+    super::automation::log_event(&format!(
+        "[OCR][发帖按钮] 聚焦弹窗右下按钮区域，尺寸={}x{}",
+        button_width, button_height
+    ));
     let modes = [
-        (4, 3, Some(200), "原始阈值 200"),
         (2, 1, None, "2 倍灰度"),
         (2, 1, Some(230), "2 倍阈值 230"),
         (2, 1, Some(160), "2 倍阈值 160"),
@@ -130,7 +155,7 @@ pub(super) fn locate_post_submit_button(path: &Path) -> anyhow::Result<Option<(i
             modes.len()
         ));
         let doc = recognize_document_image(
-            &image::DynamicImage::ImageRgba8(crop.image.clone()),
+            &image::DynamicImage::ImageRgba8(button_region.clone()),
             *scale_num,
             *scale_den,
             *threshold,
@@ -145,12 +170,10 @@ pub(super) fn locate_post_submit_button(path: &Path) -> anyhow::Result<Option<(i
                 let label_match = text.contains(&normalize_text("发帖"))
                     || text.contains(&normalize_text("发布"))
                     || text.contains("post");
-                // 发帖弹窗的按钮通常位于弹窗右下方，但不同窗口高度下
-                // 其相对位置可能高于回复弹窗按钮；按已采集的发帖截图覆盖 35%-90%。
-                let in_button_zone = center_x >= crop.width as f32 * 0.60
-                    && center_x <= crop.width as f32 * 0.98
-                    && center_y >= crop.height as f32 * 0.35
-                    && center_y <= crop.height as f32 * 0.98;
+                let in_button_zone = center_x >= button_width as f32 * 0.30
+                    && center_x <= button_width as f32 * 0.98
+                    && center_y >= button_height as f32 * 0.20
+                    && center_y <= button_height as f32 * 0.98;
                 (label_match && in_button_zone).then_some((center_x, center_y, line.text.as_str()))
             })
             .max_by(|left, right| left.1.total_cmp(&right.1));
@@ -163,8 +186,8 @@ pub(super) fn locate_post_submit_button(path: &Path) -> anyhow::Result<Option<(i
 
         if let Some((center_x, center_y, _recognized)) = candidate {
             let point = (
-                (center_x + crop.left as f32).round() as i32,
-                (center_y + crop.top as f32).round() as i32,
+                (center_x + button_left as f32 + crop.left as f32).round() as i32,
+                (center_y + button_top as f32 + crop.top as f32).round() as i32,
             );
             super::automation::log_event(&format!(
                 "[OCR][发帖按钮] 识别成功（模式：{mode_name}），坐标=({}, {})",
@@ -563,10 +586,19 @@ fn bright_row_projection(
     y_end: u32,
     threshold: u8,
 ) -> Vec<u32> {
+    let width = image.width() as usize;
+    let pixels = image.as_raw();
     (y_start..y_end)
         .map(|y| {
-            (x_start..x_end)
-                .filter(|&x| pixel_luminance(image.get_pixel(x, y).0) >= threshold)
+            (x_start as usize..x_end as usize)
+                .filter(|&x| {
+                    let offset = (y as usize * width + x) * 4;
+                    let luminance = (u16::from(pixels[offset]) * 299
+                        + u16::from(pixels[offset + 1]) * 587
+                        + u16::from(pixels[offset + 2]) * 114)
+                        / 1000;
+                    luminance >= u16::from(threshold)
+                })
                 .count() as u32
         })
         .collect()
@@ -580,10 +612,19 @@ fn bright_column_projection(
     x_end: u32,
     threshold: u8,
 ) -> Vec<u32> {
+    let width = image.width() as usize;
+    let pixels = image.as_raw();
     (x_start..x_end)
         .map(|x| {
-            (y_start..y_end)
-                .filter(|&y| pixel_luminance(image.get_pixel(x, y).0) >= threshold)
+            (y_start as usize..y_end as usize)
+                .filter(|&y| {
+                    let offset = (y * width + x as usize) * 4;
+                    let luminance = (u16::from(pixels[offset]) * 299
+                        + u16::from(pixels[offset + 1]) * 587
+                        + u16::from(pixels[offset + 2]) * 114)
+                        / 1000;
+                    luminance >= u16::from(threshold)
+                })
                 .count() as u32
         })
         .collect()
@@ -1332,6 +1373,14 @@ pub(super) fn recognize_save_draft_confirmation(path: &Path) -> anyhow::Result<b
     Ok(doc.lines.iter().any(|line| {
         text_match_ratio(&normalize_text(&line.text), &normalize_text("保存帖子")) >= 0.75
     }))
+}
+
+pub(super) fn recognize_browser_leave_confirmation(path: &Path) -> anyhow::Result<bool> {
+    let doc = recognize_document(path)?;
+    let text = normalize_text(&doc.text);
+    Ok(text.contains(&normalize_text("离开此网站"))
+        && (text.contains(&normalize_text("可能不会保存"))
+            || text.contains(&normalize_text("所做的更改"))))
 }
 
 pub(super) fn locate_discard_draft_button(path: &Path) -> anyhow::Result<Option<(i32, i32)>> {
