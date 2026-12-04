@@ -52,7 +52,7 @@ pub struct XAssistantPage {
     reply_rules: Entity<InputState>,
     _reply_rules_subscription: Subscription,
     cancel_reply: Arc<AtomicBool>,
-    // 0=未标记，1=用户点击停止，2=页面销毁；用于区分任务取消来源。
+    // 0=未标记，1=用户点击停止；用于区分任务取消来源。
     cancel_reason: Arc<AtomicU8>,
     extracted_fields: String,
     screenshots: Vec<PathBuf>,
@@ -80,17 +80,9 @@ pub struct XAssistantPage {
 
 impl Drop for XAssistantPage {
     fn drop(&mut self) {
-        // 页面关闭/销毁时通知后台阻塞任务尽快退出，避免工作线程继续运行。
-        let was_running = self.replying;
-        self.cancel_reason
-            .compare_exchange(0, 2, Ordering::AcqRel, Ordering::Acquire)
-            .ok();
-        self.cancel_reply.store(true, Ordering::Release);
-        if let Some(status) = self.floating_status.as_ref() {
-            status.mark_stopped();
-        }
-        if was_running {
-            app_log::x_info!("自动化页面关闭：已通知后台任务安全退出");
+        // 页面视图销毁不等于用户停止任务；后台自动化继续运行，显式停止仍通过停止按钮发送信号。
+        if self.replying {
+            app_log::x_info!("自动化页面关闭：后台任务继续运行，停止请使用自动化停止按钮");
         }
     }
 }

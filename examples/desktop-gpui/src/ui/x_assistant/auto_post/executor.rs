@@ -303,7 +303,15 @@ fn prefetch_loop(cancel: Arc<AtomicBool>, stop: Arc<AtomicBool>, filter: NewsFil
                     let _ = wait_or_cancel(&cancel, PREFETCH_RETRY_INTERVAL);
                 }
                 Err(error) => {
-                    app_log::post_warn!("后台预热：准备文案失败：{error:#}");
+                    let message = format!("{error:#}");
+                    if message.contains("上一次新闻改写请求仍在后台运行") {
+                        app_log::post_warn!(
+                            "后台预热：AI 改写请求仍在运行，本轮跳过文案准备并在 {:?} 后重试；不停止自动发帖循环",
+                            PREFETCH_RETRY_INTERVAL
+                        );
+                    } else {
+                        app_log::post_warn!("后台预热：准备文案失败：{message}");
+                    }
                     let _ = wait_or_cancel(&cancel, PREFETCH_RETRY_INTERVAL);
                 }
             }
